@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WonderSnap Starter</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05060a; overflow: hidden;
+    font-family: system-ui, sans-serif; color: #e8ecf5; }
+  #scene { position: fixed; inset: 0; }
+  #cam { position: fixed; right: 12px; bottom: 12px; width: 180px; border-radius: 10px;
+    transform: scaleX(-1); opacity: .65; }
+  #hud { position: fixed; left: 16px; top: 14px; line-height: 1.5; font-size: 14px; }
+  #gesture { font-size: 24px; font-weight: 600; }
+  #snap { margin-top: 8px; padding: 8px 14px; border: 0; border-radius: 8px;
+    background: #e8ecf5; color: #05060a; font-weight: 600; cursor: pointer; }
+  #snap:focus-visible { outline: 3px solid #7fd4ff; outline-offset: 2px; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<video id="cam" autoplay playsinline muted></video>
+<div id="hud">
+  <div id="gesture">Loading…</div>
+  <div id="help">Pinch = gather · Open palm = explode · Fist = tighten</div>
+  <button id="snap">Snap (S)</button>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+/* ---------- 1. Three.js scene ---------- */
+const canvas = document.getElementById("scene");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 100);
+camera.position.z = 6;
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener("resize", resize);
+resize();
+
+// Particles: each has a "home" point on a sphere, and moves toward a target
+const COUNT = 5000;
+const pos = new Float32Array(COUNT * 3);
+const vel = new Float32Array(COUNT * 3);
+const home = new Float32Array(COUNT * 3);
+for (let i = 0; i < COUNT; i++) {
+  const u = Math.random() * 2 - 1, t = Math.random() * Math.PI * 2;
+  const r = 1.4 * Math.cbrt(Math.random()), s = Math.sqrt(1 - u * u);
+  home.set([r * s * Math.cos(t), r * u, r * s * Math.sin(t)], i * 3);
+  pos.set([(Math.random() - .5) * 8, (Math.random() - .5) * 8, (Math.random() - .5) * 4], i * 3);
+}
+const geo = new THREE.BufferGeometry();
+geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+const mat = new THREE.PointsMaterial({
+  size: 0.035, color: 0x7fd4ff, transparent: true, opacity: 0.9,
+  blending: THREE.AdditiveBlending, depthWrite: false
+});
+scene.add(new THREE.Points(geo, mat));
+
+/* ---------- 2. Gesture settings (edit these to customize) ---------- */
+const MODES = {
+  idle:  { scale: 1.0,  color: 0x7fd4ff, label: "No hand" },
+  pinch: { scale: 0.12, color: 0xff6fa8, label: "Pinch" },
+  open:  { scale: 2.4,  color: 0x7fffd4, label: "Open palm" },
+  fist:  { scale: 0.55, color: 0xffb347, label: "Fist" },
+  point: { scale: 1.0,  color: 0xb69cff, label: "Hand" }
+};
+let mode = "idle";
+const center = new THREE.Vector3();      // where the particles gather (hand position)
+const targetColor = new THREE.Color(MODES.idle.color);
+
+/* ---------- 3. Gesture recognition from 21 landmarks ---------- */
+const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, (a.z - b.z) * 0.5);
+
+function detectGesture(lm) {
+  const palm = d(lm[0], lm[9]);                         // wrist to middle knuckle = hand size
+  if (d(lm[4], lm[8]) / palm < 0.35) return "pinch";    // thumb tip close to index tip
+  const tips = [8, 12, 16, 20], pips = [6, 10, 14, 18];
+  let extended = 0;
+  tips.forEach((t, i) => { if (d(lm[0], lm[t]) > d(lm[0], lm[pips[i]]) * 1.1) extended++; });
+  if (extended >= 4) return "open";
+  if (extended === 0) return "fist";
+  return "point";
+}
+
+function handToWorld(lm) {
+  const h = 2 * camera.position.z * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const w = h * camera.aspect;
+  const x = 1 - lm.x;                                   // mirror, so it feels like a mirror
+  return new THREE.Vector3((x - 0.5) * w, (0.5 - lm.y) * h, 0);
+}
+
+/* ---------- 4. Webcam + MediaPipe ---------- */
+const video = document.getElementById("cam");
+const label = document.getElementById("gesture");
+let landmarker;
+
+async function init() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+    video.srcObject = stream;
+    await video.play();
+    const fileset = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await HandLandmarker.createFromOptions(fileset, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate: "GPU"
+      },
+      runningMode: "VIDEO",
+      numHands: 1
+    });
+    label.textContent = MODES.idle.label;
+  } catch (err) {
+    label.textContent = "Camera or model failed: " + err.message;
+  }
+}
+init();
+
+/* ---------- 5. Animation loop ---------- */
+let lastVideoTime = -1;
+function frame(time) {
+  requestAnimationFrame(frame);
+
+  if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const res = landmarker.detectForVideo(video, performance.now());
+    if (res.landmarks.length) {
+      const lm = res.landmarks[0];
+      mode = detectGesture(lm);
+      center.lerp(handToWorld(lm[9]), 0.35);            // smooth hand position
+    } else {
+      mode = "idle";
+      center.lerp(new THREE.Vector3(), 0.05);
+    }
+    label.textContent = MODES[mode].label;
+    targetColor.set(MODES[mode].color);
+  }
+
+  // Move every particle toward: hand position + its home point * gesture scale
+  const s = MODES[mode].scale, t = time * 0.0004;
+  for (let i = 0; i < COUNT; i++) {
+    const k = i * 3;
+    const hx = home[k], hy = home[k + 1], hz = home[k + 2];
+    // slow swirl around Y axis
+    const c = Math.cos(t), sn = Math.sin(t);
+    const tx = center.x + (hx * c - hz * sn) * s;
+    const ty = center.y + hy * s;
+    const tz = center.z + (hx * sn + hz * c) * s;
+    vel[k]     += (tx - pos[k])     * 0.012;
+    vel[k + 1] += (ty - pos[k + 1]) * 0.012;
+    vel[k + 2] += (tz - pos[k + 2]) * 0.012;
+    vel[k] *= 0.9; vel[k + 1] *= 0.9; vel[k + 2] *= 0.9;
+    pos[k] += vel[k]; pos[k + 1] += vel[k + 1]; pos[k + 2] += vel[k + 2];
+  }
+  geo.attributes.position.needsUpdate = true;
+  mat.color.lerp(targetColor, 0.08);
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(frame);
+
+/* ---------- 6. Snap: save the canvas as PNG ---------- */
+function snap() {
+  renderer.render(scene, camera);
+  canvas.toBlob(blob => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "wondersnap-" + Date.now() + ".png";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+}
+document.getElementById("snap").addEventListener("click", snap);
+addEventListener("keydown", e => { if (e.key.toLowerCase() === "s") snap(); });
+</script>
+</body>
+</html>
